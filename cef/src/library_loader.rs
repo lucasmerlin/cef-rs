@@ -70,10 +70,14 @@ impl LibraryLoader {
 
 impl Drop for LibraryLoader {
     fn drop(&mut self) {
-        // The library stays loaded on Linux and Windows.
         #[cfg(target_os = "macos")]
         if unload_library() != 1 {
             eprintln!("cannot unload framework {}", self.path.display());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        if let Err(err) = unsafe { crate::sys::unload_library() } {
+            eprintln!("{err}");
         }
     }
 }

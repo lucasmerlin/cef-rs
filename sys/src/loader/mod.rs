@@ -8,7 +8,11 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    ptr,
+    sync::{
+        atomic::{AtomicPtr, Ordering},
+        Mutex, MutexGuard,
+    },
 };
 
 /// The file name of libcef. It is in the folder that [`crate::get_cef_dir`] returns.
@@ -49,7 +53,7 @@ mod aarch64_pc_windows_msvc;
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
 pub use aarch64_pc_windows_msvc::*;
 
-/// Why [`load_library`] failed.
+/// Why [`load_library`] or [`unload_library`] failed.
 #[derive(Debug)]
 pub enum LoadError {
     /// The library at `path` could not be loaded.
@@ -62,6 +66,11 @@ pub enum LoadError {
     /// this crate was built for.
     Function {
         name: &'static str,
+        source: Box<dyn Error + Send + Sync>,
+    },
+
+    /// The system refused to unload the library.
+    Unload {
         source: Box<dyn Error + Send + Sync>,
     },
 }
@@ -77,6 +86,10 @@ impl Display for LoadError {
                 write!(f, "the CEF library has no function {name}: {source}")?;
                 source
             }
+            Self::Unload { source } => {
+                write!(f, "cannot unload the CEF library: {source}")?;
+                source
+            }
         };
         // `libloading` keeps the reason that the system gave in the error's source.
         match source.source() {
@@ -89,19 +102,27 @@ impl Display for LoadError {
 impl Error for LoadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Library { source, .. } | Self::Function { source, .. } => Some(source.as_ref()),
+            Self::Library { source, .. }
+            | Self::Function { source, .. }
+            | Self::Unload { source } => Some(source.as_ref()),
         }
     }
 }
 
 struct Loaded {
     functions: Functions,
-
-    /// Keeps libcef loaded.
-    _library: libloading::Library,
+    library: libloading::Library,
 }
 
-static LOADED: OnceLock<Loaded> = OnceLock::new();
+/// The loaded library, or null. [`load_library`] leaks a box into it, and [`unload_library`]
+/// takes the box back.
+static LOADED: AtomicPtr<Loaded> = AtomicPtr::new(ptr::null_mut());
+
+/// Only one thread loads or unloads at a time.
+fn lock_loading() -> MutexGuard<'static, ()> {
+    static LOADING: Mutex<()> = Mutex::new(());
+    LOADING.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 /// Loads libcef from `path`, for example `<cef dir>/libcef.so`.
 ///
@@ -114,24 +135,41 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 /// Loading a library runs its start-up code. `path` must be a libcef of the version this crate
 /// was built for.
 pub unsafe fn load_library(path: &Path) -> Result<(), LoadError> {
-    // Two threads must not load at the same time, and `OnceLock::get_or_try_init` isn't stable.
-    static LOADING: Mutex<()> = Mutex::new(());
-    let _guard = LOADING.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _guard = lock_loading();
 
-    if LOADED.get().is_none() {
+    if LOADED.load(Ordering::Acquire).is_null() {
         let library = open(path)?;
         let functions = Functions::load(&library)?;
-        let _ = LOADED.set(Loaded {
-            functions,
-            _library: library,
-        });
+        let loaded = Box::new(Loaded { functions, library });
+        LOADED.store(Box::into_raw(loaded), Ordering::Release);
     }
     Ok(())
 }
 
-/// Did [`load_library`] already load libcef?
+/// Unloads the library that [`load_library`] loaded. It does nothing if none is loaded.
+///
+/// Call it right before the process exits, after `cef_shutdown`. It is what
+/// `cef_unload_library` is on macOS.
+///
+/// # Safety
+/// No thread may be inside a function of CEF, and nothing that came from CEF may be used
+/// afterwards.
+pub unsafe fn unload_library() -> Result<(), LoadError> {
+    let _guard = lock_loading();
+
+    let loaded = LOADED.swap(ptr::null_mut(), Ordering::AcqRel);
+    if loaded.is_null() {
+        return Ok(());
+    }
+    let loaded = Box::from_raw(loaded);
+    loaded.library.close().map_err(|source| LoadError::Unload {
+        source: Box::new(source),
+    })
+}
+
+/// Did [`load_library`] load libcef, and is it still loaded?
 pub fn is_library_loaded() -> bool {
-    LOADED.get().is_some()
+    !LOADED.load(Ordering::Acquire).is_null()
 }
 
 unsafe fn open(path: &Path) -> Result<libloading::Library, LoadError> {
@@ -177,10 +215,12 @@ unsafe fn function<T: Copy>(
 
 #[inline]
 fn functions() -> &'static Functions {
-    match LOADED.get() {
-        Some(loaded) => &loaded.functions,
-        None => not_loaded(),
+    let loaded = LOADED.load(Ordering::Acquire);
+    if loaded.is_null() {
+        not_loaded();
     }
+    // Only `unload_library` frees this, and nothing may call into CEF once it runs.
+    unsafe { &(*loaded).functions }
 }
 
 /// The callers are `extern "C"`, so this panic aborts the process after it printed the message.
