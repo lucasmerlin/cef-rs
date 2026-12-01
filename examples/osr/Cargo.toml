@@ -11,7 +11,7 @@ accelerated_osr = ["cef/accelerated_osr"]
 helper_name = "cefsimple_helper"
 
 [dependencies]
-cef.workspace = true
+cef = { workspace = true, features = ["download-cef"] }
 wgpu.workspace = true
 
 env_logger = "0.11"

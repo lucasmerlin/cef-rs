@@ -8,13 +8,25 @@
     clippy::all
 )]
 mod bindings;
-#[cfg(not(all(feature = "load-library", not(target_os = "macos"))))]
+#[cfg(not(any(feature = "load-library", target_os = "macos")))]
 pub use bindings::*;
 
-#[cfg(all(feature = "load-library", not(target_os = "macos")))]
+// macOS always loads libcef at run time.
+#[cfg(any(feature = "load-library", target_os = "macos"))]
 mod loader;
-#[cfg(all(feature = "load-library", not(target_os = "macos")))]
+#[cfg(any(feature = "load-library", target_os = "macos"))]
 pub use loader::*;
+
+// Without `download-cef` the build has no CEF to link to, so the app has to load it.
+#[cfg(not(any(
+    feature = "download-cef",
+    feature = "load-library",
+    feature = "dox",
+    target_os = "macos"
+)))]
+compile_error!(
+    "`cef-dll-sys` needs the `download-cef` feature, which is on by default, or `load-library`"
+);
 
 #[cfg(target_os = "windows")]
 impl Default for HWND {
@@ -105,6 +117,7 @@ mod test {
                 assert_eq!(cef_load_library(framework_dir.as_ptr().cast()), 1);
             }
 
+            // On macOS, `cef_load_library` above does this.
             #[cfg(all(feature = "load-library", not(target_os = "macos")))]
             {
                 let cef_dir = get_cef_dir().expect("CEF not found");

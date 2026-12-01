@@ -33,6 +33,7 @@ resources_path = "resources"
 [dependencies]
 cef = { workspace = true, features = [
     "build-util",
+    "download-cef",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

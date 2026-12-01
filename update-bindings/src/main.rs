@@ -96,21 +96,18 @@ fn main() -> Result<()> {
         println!("Updated: {}", cef_bindings.display());
     }
 
-    // macOS loads CEF at run time through CEF's own `cef_load_library`.
-    if !target.contains("apple") {
-        let mut sys_loader = dirs::get_sys_dir()?;
-        sys_loader.push("src");
-        sys_loader.push("loader");
-        sys_loader.push(&bindings_file);
+    let mut sys_loader = dirs::get_sys_dir()?;
+    sys_loader.push("src");
+    sys_loader.push("loader");
+    sys_loader.push(&bindings_file);
 
-        let loader = loader::generate_bindings(&sys_bindings)?;
-        let source = read_bindings(&loader)?;
-        let dest = read_bindings(&sys_loader).unwrap_or_default();
+    let loader = loader::generate_bindings(&sys_bindings)?;
+    let source = read_bindings(&loader)?;
+    let dest = read_bindings(&sys_loader).unwrap_or_default();
 
-        if source != dest {
-            fs::copy(&loader, &sys_loader)?;
-            println!("Updated: {}", sys_loader.display());
-        }
+    if source != dest {
+        fs::copy(&loader, &sys_loader)?;
+        println!("Updated: {}", sys_loader.display());
     }
 
     let resources = resources::generate_bindings(&sys_bindings)?;

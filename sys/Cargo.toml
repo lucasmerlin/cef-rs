@@ -13,10 +13,18 @@ repository.workspace = true
 doctest = false
 
 [features]
+default = ["download-cef"]
 dox = []
 sandbox = []
+# Get CEF at build time: download it, or take it from `CEF_PATH`. On Linux and Windows, the
+# build then also links to CEF, unless `load-library` is on.
+#
+# Without this feature the build script does nothing. On Linux and Windows you then need
+# `load-library`. The app has to get CEF some other way before it loads it.
+download-cef = ["dep:anyhow", "dep:download-cef"]
 # Load libcef at run time on Linux and Windows, with `load_library`, instead of linking to it.
-# macOS always loads it at run time, so this changes nothing there.
+# The functions of this crate are then Rust functions that call into the loaded library.
+# macOS always works like this, so the feature changes nothing there.
 load-library = ["dep:libloading"]
 
 [package.metadata.docs.rs]
@@ -25,9 +33,9 @@ features = ["dox", "load-library"]
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libloading = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libloading.workspace = true
+
 [build-dependencies]
-anyhow.workspace = true
-cc.workspace = true
-cmake.workspace = true
-download-cef.workspace = true
-serde_json.workspace = true
+anyhow = { workspace = true, optional = true }
+download-cef = { workspace = true, optional = true }
