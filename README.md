@@ -135,9 +135,26 @@ be used if the library isn't located next to the executable. The `cefsimple` exa
 cargo run --bin cefsimple --features load-library
 ```
 
+### Build Without Downloading CEF
+
+The build downloads CEF, or takes it from `CEF_PATH`. That is the `download-cef` feature, which is
+on by default. An app that gets CEF some other way, for example one that downloads it when the
+user first needs it, can turn the feature off. The build script then does nothing:
+
+```toml
+cef = { version = "*", default-features = false, features = ["load-library"] }
+```
+
+On Linux and Windows you then need `load-library`, because there is no CEF to link to. macOS
+always loads CEF at run time. The app loads the library with `LibraryLoader::from_library_path`,
+from wherever it put CEF.
+
+If you already use `default-features = false` and want the build to get CEF as before, add
+`download-cef` to your features.
+
 ### Cross-compiling to Windows
 
-The `cef-dll-sys` crate can be cross-compiled to `x86_64-pc-windows-msvc` from Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), which downloads the Windows SDK and sets up a `clang-cl` toolchain for both Rust and CMake. Install `clang`, `lld`, `llvm` and `ninja` from your package manager (the MSVC STL headers require Clang 19 or newer; on Ubuntu 24.04 use [apt.llvm.org](https://apt.llvm.org/)), then:
+The `cef-dll-sys` crate can be cross-compiled to `x86_64-pc-windows-msvc` from Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin), which downloads the Windows SDK and sets up a `clang-cl` toolchain for Rust. Install `clang`, `lld` and `llvm` from your package manager (the MSVC STL headers require Clang 19 or newer; on Ubuntu 24.04 use [apt.llvm.org](https://apt.llvm.org/)), then:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc
@@ -145,7 +162,7 @@ cargo install cargo-xwin
 cargo xwin build --target x86_64-pc-windows-msvc
 ```
 
-The `libcef_dll_wrapper` static library is built with `clang-cl` and the CEF runtime files are copied next to the output binaries, exactly like a native Windows build. The `CEF_PATH` environment variable works the same way as well: the Windows CEF binaries are downloaded into their own `cef_windows_x86_64` directory next to the host ones.
+The CEF runtime files are copied next to the output binaries, exactly like a native Windows build. The `CEF_PATH` environment variable works the same way as well: the Windows CEF binaries are downloaded into their own `cef_windows_x86_64` directory next to the host ones.
 
 ## Contributing
 

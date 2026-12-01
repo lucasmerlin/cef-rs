@@ -14,10 +14,15 @@ repository.workspace = true
 name = "bundle-cef-app"
 
 [features]
-default = ["sandbox", "build-util", "resources"]
+default = ["sandbox", "build-util", "resources", "download-cef"]
 dox = ["cef-dll-sys/dox"]
 sandbox = ["cef-dll-sys/sandbox"]
-# Load libcef at run time on Linux and Windows, with `library_loader::LibraryLoader`.
+# Get CEF at build time: download it, or take it from `CEF_PATH`. Without this feature the build
+# downloads nothing. On Linux and Windows you then need `load-library`. The app has to get CEF
+# some other way before it loads it.
+download-cef = ["cef-dll-sys/download-cef"]
+# Load libcef at run time on Linux and Windows, with `library_loader::LibraryLoader`, instead
+# of linking to it. macOS always works like this.
 load-library = ["cef-dll-sys/load-library"]
 resources = []
 

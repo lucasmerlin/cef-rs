@@ -21,6 +21,21 @@ pub fn generate_bindings(source_path: &Path) -> crate::Result<PathBuf> {
     Ok(out_file)
 }
 
+/// Functions in the macOS bindings that the CEF framework doesn't have, so they can't be loaded
+/// from it. CEF's C++ wrapper has most of them, and `libcef_sandbox.dylib` the other two.
+///
+/// `sys/src/loader/mac.rs` has Rust versions of the wrapper's ones.
+const NOT_IN_THE_LIBRARY: &[&str] = &[
+    "cef_load_library",
+    "cef_unload_library",
+    "cef_scoped_library_loader_create",
+    "cef_scoped_library_loader_free",
+    "cef_sandbox_initialize",
+    "cef_sandbox_destroy",
+    "cef_scoped_sandbox_initialize",
+    "cef_scoped_sandbox_destroy",
+];
+
 #[derive(Default)]
 struct ParseTree<'a> {
     functions: Vec<&'a syn::ForeignItemFn>,
@@ -143,7 +158,12 @@ impl<'a> From<&'a syn::File> for ParseTree<'a> {
                 })
                 .flat_map(|items| {
                     items.iter().filter_map(|item| match item {
-                        syn::ForeignItem::Fn(function) => Some(function),
+                        syn::ForeignItem::Fn(function)
+                            if !NOT_IN_THE_LIBRARY
+                                .contains(&function.sig.ident.to_string().as_str()) =>
+                        {
+                            Some(function)
+                        }
                         _ => None,
                     })
                 })

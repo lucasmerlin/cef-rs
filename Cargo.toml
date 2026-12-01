@@ -24,16 +24,14 @@ repository = "https://github.com/tauri-apps/cef-rs"
 
 [workspace.dependencies]
 cef = { path = "cef", default-features = false }
-cef-dll-sys = { version = "158.0.0", path = "sys" }
+cef-dll-sys = { version = "158.0.0", path = "sys", default-features = false }
 download-cef = { version = "3.0.1", path = "download-cef" }
 
 anyhow = "1"
 ash = "0.38"
 bindgen = "0.73"
 cargo_metadata = "0.23.1"
-cc = "1.2.8"
 clap = { version = "4", features = ["derive"] }
-cmake = "0.1.52"
 convert_case = "0.12"
 git-cliff = "2.14"
 git-cliff-core = "2"

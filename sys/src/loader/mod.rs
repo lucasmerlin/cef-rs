@@ -1,14 +1,23 @@
-//! Loads libcef at run time on Linux and Windows. macOS has `cef_load_library` for this.
+//! Loads libcef at run time.
 //!
-//! With the `load-library` feature, the executable doesn't link to libcef. Every `cef_*`
-//! function of this crate is then a small generated Rust function. It calls the real function
-//! through a table of addresses, and [`load_library`] fills that table.
+//! On macOS, and with the `load-library` feature on Linux and Windows, the executable doesn't
+//! link to libcef. Every `cef_*` function of this crate is then a small generated Rust function.
+//! It calls the real function through a table of addresses, and [`load_library`] fills that
+//! table.
+//!
+//! CEF's C++ wrapper does the same thing on macOS, with `cef_load_library`. This crate used to
+//! build the wrapper for that. `mac.rs` has Rust versions of the wrapper's functions, so code
+//! that calls them still works.
 
 use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    ptr,
+    sync::{
+        atomic::{AtomicPtr, Ordering},
+        Mutex,
+    },
 };
 
 /// The file name of libcef. It is in the folder that [`crate::get_cef_dir`] returns.
@@ -16,8 +25,12 @@ use std::{
 pub const LIBRARY_NAME: &str = "libcef.dll";
 
 /// The file name of libcef. It is in the folder that [`crate::get_cef_dir`] returns.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 pub const LIBRARY_NAME: &str = "libcef.so";
+
+/// The path of the CEF library inside the folder that [`crate::get_cef_dir`] returns.
+#[cfg(target_os = "macos")]
+pub const LIBRARY_NAME: &str = crate::FRAMEWORK_PATH;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64_unknown_linux_gnu;
@@ -48,6 +61,25 @@ pub use i686_pc_windows_msvc::*;
 mod aarch64_pc_windows_msvc;
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
 pub use aarch64_pc_windows_msvc::*;
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+mod x86_64_apple_darwin;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub use x86_64_apple_darwin::*;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod aarch64_apple_darwin;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use aarch64_apple_darwin::*;
+
+#[cfg(target_os = "macos")]
+mod mac;
+// By name, so that they win over the linked functions of the same name in the bindings.
+#[cfg(target_os = "macos")]
+pub use mac::{
+    cef_load_library, cef_scoped_library_loader_create, cef_scoped_library_loader_free,
+    cef_scoped_sandbox_destroy, cef_scoped_sandbox_initialize, cef_unload_library,
+};
 
 /// Why [`load_library`] failed.
 #[derive(Debug)]
@@ -101,9 +133,16 @@ struct Loaded {
     _library: libloading::Library,
 }
 
-static LOADED: OnceLock<Loaded> = OnceLock::new();
+/// The loaded library, or null. [`load_library`] leaks a box into it.
+///
+/// It isn't a `OnceLock`, because `cef_unload_library` on macOS takes the box back.
+static LOADED: AtomicPtr<Loaded> = AtomicPtr::new(ptr::null_mut());
 
-/// Loads libcef from `path`, for example `<cef dir>/libcef.so`.
+/// Only one thread loads or unloads at a time.
+static LOADING: Mutex<()> = Mutex::new(());
+
+/// Loads libcef from `path`, for example `<cef dir>/libcef.so`. On macOS this is the binary
+/// inside the framework.
 ///
 /// Call this once, before any other function of CEF. Do it in every process, so also in the
 /// helper processes that CEF starts. It does nothing if libcef is already loaded.
@@ -114,50 +153,77 @@ static LOADED: OnceLock<Loaded> = OnceLock::new();
 /// Loading a library runs its start-up code. `path` must be a libcef of the version this crate
 /// was built for.
 pub unsafe fn load_library(path: &Path) -> Result<(), LoadError> {
-    // Two threads must not load at the same time, and `OnceLock::get_or_try_init` isn't stable.
-    static LOADING: Mutex<()> = Mutex::new(());
     let _guard = LOADING.lock().unwrap_or_else(|poison| poison.into_inner());
 
-    if LOADED.get().is_none() {
+    if LOADED.load(Ordering::Acquire).is_null() {
         let library = open(path)?;
         let functions = Functions::load(&library)?;
-        let _ = LOADED.set(Loaded {
+        let loaded = Box::new(Loaded {
             functions,
             _library: library,
         });
+        LOADED.store(Box::into_raw(loaded), Ordering::Release);
     }
     Ok(())
 }
 
-/// Did [`load_library`] already load libcef?
+/// Forgets the loaded library and returns it, so that the caller can unload it. `None` if no
+/// library is loaded.
+///
+/// # Safety
+/// No thread may be inside a function of CEF, and nothing that came from CEF may be used
+/// afterwards.
+#[cfg(target_os = "macos")]
+unsafe fn take_library() -> Option<libloading::Library> {
+    let _guard = LOADING.lock().unwrap_or_else(|poison| poison.into_inner());
+
+    let loaded = LOADED.swap(ptr::null_mut(), Ordering::AcqRel);
+    if loaded.is_null() {
+        return None;
+    }
+    let Loaded { _library, .. } = *Box::from_raw(loaded);
+    Some(_library)
+}
+
+/// Did [`load_library`] load libcef, and is it still loaded?
 pub fn is_library_loaded() -> bool {
-    LOADED.get().is_some()
+    !LOADED.load(Ordering::Acquire).is_null()
 }
 
 unsafe fn open(path: &Path) -> Result<libloading::Library, LoadError> {
-    #[cfg(target_os = "windows")]
-    let library = {
-        use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
+    let library = cfg_select! {
+        target_os = "windows" => {{
+            use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
 
-        // libcef.dll needs other DLLs from its own folder. With this flag Windows looks there
-        // first. The flag only works with an absolute path.
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        Library::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH).map(libloading::Library::from)
+            // libcef.dll needs other DLLs from its own folder. With this flag Windows looks
+            // there first. The flag only works with an absolute path.
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            Library::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH)
+        }}
+        target_os = "macos" => {{
+            use libloading::os::unix::{Library, RTLD_LAZY, RTLD_LOCAL};
+
+            // Look up names in this library only, and not in the ones that it loads.
+            const RTLD_FIRST: std::os::raw::c_int = 0x100;
+
+            // These are the flags of `cef_load_library` in CEF's C++ wrapper.
+            Library::open(Some(path), RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST)
+        }}
+        _ => {{
+            use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+
+            // `RTLD_LOCAL` is what CEF's own loader uses on macOS. It keeps the names in
+            // libcef out of the way of other libraries.
+            Library::open(Some(path), RTLD_NOW | RTLD_LOCAL)
+        }}
     };
 
-    #[cfg(not(target_os = "windows"))]
-    let library = {
-        use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-
-        // `RTLD_LOCAL` is what CEF's own loader uses on macOS. It keeps the names in libcef
-        // out of the way of other libraries.
-        Library::open(Some(path), RTLD_NOW | RTLD_LOCAL).map(libloading::Library::from)
-    };
-
-    library.map_err(|source| LoadError::Library {
-        path: path.to_owned(),
-        source: Box::new(source),
-    })
+    library
+        .map(libloading::Library::from)
+        .map_err(|source| LoadError::Library {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
 }
 
 /// Looks up the function `name` in `library`. `name` ends with a NUL byte, which the lookup
@@ -177,10 +243,12 @@ unsafe fn function<T: Copy>(
 
 #[inline]
 fn functions() -> &'static Functions {
-    match LOADED.get() {
-        Some(loaded) => &loaded.functions,
-        None => not_loaded(),
+    let loaded = LOADED.load(Ordering::Acquire);
+    if loaded.is_null() {
+        not_loaded();
     }
+    // Only `cef_unload_library` on macOS frees this, and nothing may call into CEF once it runs.
+    unsafe { &(*loaded).functions }
 }
 
 /// The callers are `extern "C"`, so this panic aborts the process after it printed the message.
